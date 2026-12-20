@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """task_state 单元测试：全部在临时目录运行，不碰真实任务。"""
+import hashlib
 import json
 import sys
 import tempfile
@@ -79,7 +80,7 @@ class TaskStateTest(unittest.TestCase):
         errors = []
         def worker(n):
             try:
-                self.store.verifier_record(self.tid, {"passed": True, "n": n})
+                self.store.verifier_record(self.tid, {"passed": True, "feedback": "ok", "n": n}, owner="vt-owner:verifier")
             except Exception as exc:  # noqa: BLE001
                 errors.append(exc)
         threads = [threading.Thread(target=worker, args=(i,)) for i in range(10)]
@@ -128,6 +129,120 @@ class TaskStateTest(unittest.TestCase):
         lines = (self.store.task_dir(self.tid) / "events.jsonl").read_text().splitlines()
         events = [json.loads(line)["event"] for line in lines]
         self.assertEqual(events, ["created", "step_start"])
+
+    def _complete_all_steps(self):
+        for key in ("inspect", "produce", "send"):
+            self.store.step_start(self.tid, key)
+            self.store.step_done(self.tid, key, [f"evidence/{key}.txt"])
+
+    def test_done_requires_latest_verifier_pass(self):
+        self._complete_all_steps()
+        self.store.transition(self.tid, "verifying")
+        with self.assertRaises(TaskStateError):
+            self.store.transition(self.tid, "done")
+        self.store.verifier_record(
+            self.tid, {"passed": False, "feedback": "证据不足"},
+            owner="vt-owner:verifier")
+        with self.assertRaises(TaskStateError):
+            self.store.transition(self.tid, "done")
+        self.store.verifier_record(
+            self.tid, {"passed": True, "feedback": "通过",
+                       "checked_evidence": ["evidence/inspect.txt"]},
+            owner="vt-owner:verifier")
+        state = self.store.transition(self.tid, "done")
+        self.assertEqual(state["status"], "done")
+
+    def test_workflow_blocked_idempotent_and_resume_requires_evidence(self):
+        token = "verifier-secret-for-test"
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        self.store.workflow_register(self.tid, "vt-owner", "vt-owner:verifier",
+                                     verifier_token_hash=token_hash)
+        state = self.store.workflow_blocked(
+            self.tid, "等待用户批准", owner="vt-owner", phase="produce",
+            entry="send", requires=["用户明确批准"])
+        self.assertEqual(state["status"], "blocked")
+        self.assertEqual(state["blocker"]["phase"], "produce")
+        self.assertTrue(state["resume"]["requires_blocker_resolution"])
+        state = self.store.workflow_blocked(
+            self.tid, "仍等待用户批准", owner="vt-owner", phase="produce")
+        self.assertEqual(state["blocker"]["reason"], "仍等待用户批准")
+        with self.assertRaises(TaskStateError):
+            self.store.workflow_resume(self.tid, owner="vt-owner",
+                                       resolution_evidence="")
+        state = self.store.workflow_resume(
+            self.tid, owner="vt-owner",
+            resolution_evidence="用户已在当前对话明确批准")
+        self.assertEqual(state["status"], "running")
+        self.assertIsNone(state["blocker"])
+        self.assertEqual(
+            state["workflow"]["last_blocker_resolution"]["evidence"],
+            "用户已在当前对话明确批准")
+
+    def test_verifier_permission_and_token(self):
+        token = "verifier-secret-for-test"
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        self.store.workflow_register(self.tid, "vt-owner", "vt-owner:verifier",
+                                     verifier_token_hash=token_hash)
+        record = {"passed": True, "feedback": "通过", "checked_evidence": []}
+        with self.assertRaises(TaskStateError):
+            self.store.verifier_record(self.tid, record, owner="vt-owner",
+                                       verifier_token=token)
+        with self.assertRaises(TaskStateError):
+            self.store.verifier_record(self.tid, record,
+                                       owner="vt-owner:verifier",
+                                       verifier_token="wrong")
+        with self.assertRaises(TaskStateError):
+            self.store.verifier_record(
+                self.tid, {"passed": "yes", "feedback": "bad"},
+                owner="vt-owner:verifier", verifier_token=token)
+        state = self.store.verifier_record(
+            self.tid, record, owner="vt-owner:verifier", verifier_token=token)
+        self.assertEqual(state["verifier_records"][-1]["verifier_owner"],
+                         "vt-owner:verifier")
+
+    def test_step_reopen_invalidates_verifier_pass(self):
+        self._complete_all_steps()
+        self.store.verifier_record(
+            self.tid, {"passed": True, "feedback": "通过"},
+            owner="vt-owner:verifier")
+        self.store.step_reopen(self.tid, "produce", "发现证据错误")
+        latest = self.store.load(self.tid)["verifier_records"][-1]
+        self.assertFalse(latest["passed"])
+        self.assertTrue(latest["invalidated"])
+
+    def test_workflow_done_closes_verified_unclosed_and_is_idempotent(self):
+        token = "verifier-secret-for-test"
+        token_hash = hashlib.sha256(token.encode()).hexdigest()
+        self.store.workflow_register(self.tid, "vt-owner", "vt-owner:verifier",
+                                     verifier_token_hash=token_hash)
+        for key in ("inspect", "produce", "send"):
+            self.store.step_start(self.tid, key, owner="vt-owner")
+            self.store.step_done(self.tid, key, [f"evidence/{key}.txt"],
+                                 owner="vt-owner")
+        report = self.store.reconcile(self.tid)
+        self.assertTrue(report["needs_verification"])
+        with self.assertRaises(TaskStateError):
+            self.store.workflow_done(self.tid, owner="vt-owner")
+        self.store.verifier_record(
+            self.tid, {"passed": True, "feedback": "通过",
+                       "checked_evidence": ["evidence/produce.txt"]},
+            owner="vt-owner:verifier", verifier_token=token)
+        report = self.store.reconcile(self.tid)
+        self.assertTrue(report["verified_unclosed"])
+        state = self.store.workflow_done(self.tid, owner="vt-owner")
+        self.assertEqual(state["status"], "done")
+        self.assertIsNone(state["lease"])
+        state = self.store.workflow_done(self.tid, owner="vt-owner")
+        self.assertEqual(state["status"], "done")
+
+    def test_legacy_done_without_verifier_still_loads(self):
+        state_path = self.store.state_path(self.tid)
+        state = json.loads(state_path.read_text())
+        state["status"] = "done"
+        state["verifier_records"] = []
+        state_path.write_text(json.dumps(state, ensure_ascii=False))
+        loaded = self.store.load(self.tid)
+        self.assertEqual(loaded["status"], "done")
 
 
 if __name__ == "__main__":

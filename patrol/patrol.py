@@ -24,6 +24,49 @@ NO_HEARTBEAT = 7200
 
 def sha(p): return hashlib.sha256(p.read_bytes()).hexdigest()
 
+def collect_task_anomalies(s, now):
+    """只读检查单个 task_state；不恢复、不重启、不改状态。"""
+    anomalies = []
+    tid = s.get("task_id", "unknown")
+    lease = s.get("lease")
+    lease_expired_long = bool(lease and now - lease.get("expires_at", now) > LEASE_GRACE)
+    if lease_expired_long and s.get("status") in ("running", "verifying"):
+        anomalies.append({"type": "lease_expired", "task": tid,
+                          "detail": f"租约过期超过{LEASE_GRACE//60}分钟,状态{s['status']}"})
+    blocker = s.get("blocker")
+    if s.get("status") == "blocked" and not blocker:
+        anomalies.append({"type": "blocked_without_blocker", "task": tid,
+                          "detail": "任务状态为 blocked，但 blocker 为空"})
+    if blocker and blocker.get("since"):
+        try:
+            since = datetime.fromisoformat(blocker["since"]).timestamp()
+            if now - since > BLOCKED_TIMEOUT:
+                anomalies.append({"type": "blocked_timeout", "task": tid,
+                                  "detail": blocker.get("reason", "")})
+        except ValueError:
+            pass
+    plan = s.get("plan", [])
+    all_done = bool(plan) and all(x.get("status") == "done" for x in plan)
+    records = s.get("verifier_records") or []
+    latest = records[-1] if records else None
+    verifier_passed = bool(latest and latest.get("passed") is True)
+    if all_done and s.get("status") != "done" and not verifier_passed:
+        anomalies.append({"type": "unverified_complete", "task": tid,
+                          "detail": "步骤全部 done，但最新 verifier 未通过，需要补独立验证"})
+    if all_done and s.get("status") != "done" and verifier_passed:
+        anomalies.append({"type": "verified_unclosed", "task": tid,
+                          "detail": "最新 verifier 已通过，但任务状态尚未 done，只需收尾"})
+    in_prog = [x["key"] for x in plan if x.get("status") == "in_progress"]
+    if in_prog and lease and lease.get("expires_at", now) < now:
+        try:
+            updated = datetime.fromisoformat(s["updated_at"]).timestamp()
+            if now - updated > NO_HEARTBEAT:
+                anomalies.append({"type": "no_heartbeat", "task": tid,
+                                  "detail": f"步骤{in_prog}超过2小时无更新且租约过期"})
+        except (ValueError, KeyError):
+            pass
+    return anomalies
+
 def main():
     anomalies = []
     now = time.time()
@@ -34,30 +77,7 @@ def main():
         except Exception as e:
             anomalies.append({"type": "state_unreadable", "task": state_path.parent.name, "detail": str(e)})
             continue
-        tid = s.get("task_id", state_path.parent.name)
-        lease = s.get("lease")
-        lease_expired_long = bool(lease and now - lease.get("expires_at", now) > LEASE_GRACE)
-        if lease_expired_long and s.get("status") in ("running", "verifying"):
-            anomalies.append({"type": "lease_expired", "task": tid,
-                              "detail": f"租约过期超过{LEASE_GRACE//60}分钟,状态{s['status']}"})
-        blocker = s.get("blocker")
-        if blocker and blocker.get("since"):
-            try:
-                since = datetime.fromisoformat(blocker["since"]).timestamp()
-                if now - since > BLOCKED_TIMEOUT:
-                    anomalies.append({"type": "blocked_timeout", "task": tid,
-                                      "detail": blocker.get("reason", "")})
-            except ValueError:
-                pass
-        in_prog = [x["key"] for x in s.get("plan", []) if x.get("status") == "in_progress"]
-        if in_prog and lease and lease.get("expires_at", now) < now:
-            try:
-                updated = datetime.fromisoformat(s["updated_at"]).timestamp()
-                if now - updated > NO_HEARTBEAT:
-                    anomalies.append({"type": "no_heartbeat", "task": tid,
-                                      "detail": f"步骤{in_prog}超过2小时无更新且租约过期"})
-            except (ValueError, KeyError):
-                pass
+        anomalies.extend(collect_task_anomalies(s, now))
     # 自改进 NOTES 近 25 小时内有更新 -> 提示查看(不判断对错)
     si = _path("PATROL_SELF_IMPROVEMENT_DIR", HOME / "workspace/self_improvement")
     if si.exists():

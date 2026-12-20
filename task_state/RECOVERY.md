@@ -40,3 +40,10 @@
 恢复时先去目标系统核查是否已生效，再用 `external_result` 补记，
 禁止直接重做。`reconcile` 会把它们列在
 `external_actions_needing_check` 里。
+
+## blocked、待补验证与已验证未关闭
+
+- `reconcile` 的 `needs_verification=true` 表示步骤全部 done，但最新 verifier 未通过。应重新启动 verified-task 补独立验证，不要直接标记 done。
+- `verified_unclosed=true` 表示 verifier 已通过但任务状态未关闭。调用 `workflow-done` 只收尾，不重跑步骤或验证。
+- 任务为 `blocked` 时，先实际核查 blocker 是否解除。重新启动 workflow 本身不是解除证据；确认解除后用 `workflow-resume <task-id> "<具体解除证据>" --owner <executor-owner>` 恢复。
+- 旧 paused workflow run 使用启动时的脚本快照，不会自动获得新逻辑；补验证应新启动 verified-task。

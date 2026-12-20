@@ -19,3 +19,6 @@
 
 ## 边界
 普通短任务不强制建档（避免流程压过日常）；状态记录是否建立仍依赖助手自觉，协议是约定而非代码强制。
+
+## 后续可靠性修复（2026-12-19 晚）
+真实使用发现：步骤全部 done 后仍可绕过 verifier 关闭任务，workflow blocked 时 blocker 也可能没有写入 state。修复后 `done` 要求最新 verifier 记录为通过，`step-reopen` 使旧通过失效；新增 `workflow-register`、`workflow-blocked`、`workflow-resume`、`workflow-done`，分别登记 executor/verifier、幂等记录 blocker、凭实际解除证据恢复、原子收尾并释放租约。verifier 写入要求独立 owner，并可校验 token 哈希。state 仍为 schema v1，`workflow`、`blocker`、`resume` 与 verifier 新增键属于向后兼容扩展，旧 state 缺少这些键仍可读取。

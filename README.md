@@ -18,10 +18,10 @@ Agent 执行长任务时常见的失败方式：
 
 ## 核心能力
 
-1. **任务状态管理**（`task_state/`）：每任务一个目录，`state.json` 为唯一事实源，事件日志追加审计，证据文件落盘。状态机、原子写入、文件锁+乐观版本、租约与过期拒绝、外部动作幂等键、中断对账（reconcile 按幂等性给出恢复建议）。纯 Python 标准库。
+1. **任务状态管理**（`task_state/`）：每任务一个目录，`state.json` 为唯一事实源，事件日志追加审计，证据文件落盘。状态机、原子写入、文件锁+乐观版本、租约与过期拒绝、外部动作幂等键、中断对账（reconcile 按幂等性给出恢复建议，并识别待补验证/已验证未关闭）。`done` 要求全部步骤完成且最新独立 verifier 记录为通过；步骤重开会使旧通过失效。纯 Python 标准库。
 2. **独立验证与有限修复**（`workflow/` + 方法论）：inspect → produce → 独立 verify → 有限 repair → deliver。验证者与执行者分离，只看目标、完整验收标准与证据，亲自打开证据核对，判定登记在案且原始判定保留；外部高风险动作在流程内拦截。
 3. **可靠性策略管理**（`reliability_control/`）：Reliability Control 机制决定每次任务的保护等级——强制（forced）、智能判断（smart，默认）、关闭（off）三种模式，状态持久化、切换留日志。当前 Muse 上的 Skill 是它的平台适配实例（`adapters/muse/`），换平台只需重写适配层。强制模式依赖规则提醒与事后审计，不是代码级强制，详见 docs/reliability-control.md。
-4. **长期运行巡检**（`patrol/`）：只读检查卡住任务（租约过期、blocked 超时、无心跳三重阈值防误报）、自改进变更提示、人格文件哈希变化只报告不自动恢复、渠道规则快照过期提示。
+4. **长期运行巡检**（`patrol/`）：只读检查卡住任务（租约过期、blocked 超时、无心跳三重阈值防误报）、步骤全完成但未验证、已验证未关闭、blocked 状态缺少 blocker、自改进变更提示、人格文件哈希变化只报告不自动恢复、渠道规则快照过期提示。
 
 ## 适合什么场景
 
@@ -47,7 +47,7 @@ Agent 执行长任务时常见的失败方式：
 ## 优势与局限
 
 优势：零依赖、状态可审计可恢复、验证独立于执行、失败数据完整保留、机制与人格解耦。
-局限：机制是否被使用取决于 Agent 自觉建档（协议是约定非代码强制）；验证者是模型判断，验收写含糊会漏检；workflow 成本高；部分结论为机制层证据而非模型可靠性统计（见实验边界）。
+局限：机制是否被使用取决于 Agent 自觉建档与调用 workflow（协议是约定非代码强制，当前没有每条消息进入主 Agent 前的统一入口钩子）；验证者是模型判断，验收写含糊会漏检；子 Agent 本身崩溃时可能来不及登记 blocked；workflow 成本高；部分结论为机制层证据而非模型可靠性统计（见实验边界）。
 
 ## 结果（2026-12-19 现场测量）
 
@@ -67,7 +67,8 @@ Agent 执行长任务时常见的失败方式：
 
 - 对照实验是**机制层**模拟：证明机制在场时能拦住错误，不证明模型每次都会正确使用机制。模型层证据是种子缺陷全流程 n=1。
 - 验证者是模型判断，验收标准写得含糊时缺陷可能漏过。
-- 机制是否被使用取决于助手自觉建档；工作协议是约定，不是代码强制。
+- 机制是否被使用取决于助手自觉建档与调用 workflow；工作协议是约定，不是代码强制。当前没有每条消息进入主 Agent 前的统一入口钩子，work 识别与 workflow 触发仍依赖主 Agent 判断。
+- verifier token 只隔离 executor 与 verifier 的写入权限；启动 workflow 的主 Agent 仍知道 token，这不是对主 Agent 的密码学隔离。
 - 自改进机制不修改人格文件是文档与观察结论，非技术强制；巡检只提示、不自动恢复。
 - token 数据与测量日期、模型、平台上下文注入方式相关，复现时数值会不同。
 
@@ -76,7 +77,8 @@ Agent 执行长任务时常见的失败方式：
 环境：Python 3.12+，仅标准库。workflow 部分需要 Muse 运行时。
 
 ```bash
-cd task_state && python3 -m unittest test_task_state test_concurrency   # 14 个测试
+cd task_state && python3 -m unittest test_task_state test_concurrency   # 20 个测试
+cd patrol && python3 -m unittest test_patrol   # 4 个测试
 python3 benchmark/benchmark.py control /tmp/control.json
 python3 benchmark/benchmark.py treatment /tmp/treatment.json
 python3 -m unittest reliability_control.test_mode  # 或 cd reliability_control && python3 -m unittest test_mode
@@ -99,10 +101,14 @@ python3 task_state.py --root /tmp/demo claim my-task main
 python3 task_state.py --root /tmp/demo transition my-task running --owner main
 python3 task_state.py --root /tmp/demo step-start my-task s1 --owner main
 python3 task_state.py --root /tmp/demo step-done my-task s1 --owner main /tmp/demo/evidence.txt
-python3 task_state.py --root /tmp/demo reconcile my-task
+python3 task_state.py --root /tmp/demo reconcile my-task   # needs_verification=true
+python3 task_state.py --root /tmp/demo verifier-record my-task \
+  '{"passed":true,"feedback":"证据已核对","checked_evidence":["/tmp/demo/evidence.txt"]}' \
+  --owner main:verifier
+python3 task_state.py --root /tmp/demo workflow-done my-task --owner main
 ```
 
-以上命令已实际运行验证（2026-12-19）。
+以上命令已实际运行验证。可靠性修复后，task_state、patrol 与 reliability_control 合计 29 个自动化测试。
 
 ## 背景：这个项目怎么来的
 
@@ -113,6 +119,8 @@ python3 task_state.py --root /tmp/demo reconcile my-task
 3. **长期运行可靠性**（docs/phase3-long-running.md）：巡检、渠道规则对齐、定时任务检查点与防重复触发，含改造前后对照实验。
 
 改造全程人格文件哈希不变；用户确立的约束是「不把助手变成机械任务执行器」，方法论见 docs/personality-separation.md。
+
+后续真实使用暴露了 workflow paused 后绕过验证、blocked 未落盘、deliver 未关闭任务等问题。2026-12-19 晚完成第一阶段可靠性修复：verifier 完成门禁、独立 verifier owner 与 token 哈希、blocked/resume/done 状态同步、补验证与只收尾路径、patrol 未验证异常报告。state 仍为 schema v1，新增字段属于向后兼容扩展。
 
 ## License
 

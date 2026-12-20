@@ -11,3 +11,6 @@
 
 ## 人格连续性
 三阶段全程人格文件哈希不变（实施前后对照）。自改进机制不写人格文件为文档+观察结论，无技术强制证明；巡检是提示层而非 enforcement。
+
+## 后续可靠性修复（2026-12-19 晚）
+patrol 新增三类只读异常：`unverified_complete`（步骤全部 done 但最新 verifier 未通过）、`verified_unclosed`（verifier 已通过但任务状态未 done）、`blocked_without_blocker`（状态 blocked 但 blocker 为空）。巡检仍只报告，不自动恢复、重启或改写任务状态。

@@ -7,7 +7,7 @@
 """
 import json, sys, tempfile, time
 from pathlib import Path
-sys.path.insert(0, str(Path.home() / "workspace/tasks/_lib"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "task_state"))
 from task_state import TaskStore, TaskStateError, DuplicateAction
 
 SCENARIOS = ["interrupt", "defect", "duplicate", "stale_lease", "external", "long_checkpoint"]
@@ -72,9 +72,10 @@ def treatment(scenario, rep, work: Path):
         store.step_start(tid, "report", owner="w1")
         output = "# 报告 2026 beta END"
         detected = "alpha" not in output     # 独立验证逐条核对
-        store.verifier_record(tid, {"passed": not detected, "feedback": "缺alpha"}, owner="w1")
+        store.verifier_record(tid, {"passed": not detected, "feedback": "缺alpha"}, owner="w1:verifier")
         if detected:
             output = "# 报告 2026 alpha beta END"  # repair
+            store.verifier_record(tid, {"passed": True, "feedback": "alpha 已补齐"}, owner="w1:verifier")
         store.step_done(tid, "report", ["ev/report.md"], owner="w1")
         return rec("treatment", scenario, rep, "alpha" in output, detected, None, 0, 2400,
                    "验证抓住缺陷并修复后交付")

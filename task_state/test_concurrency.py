@@ -18,7 +18,7 @@ PLAN = [{"key": "a", "title": "A"}, {"key": "b", "title": "B"}]
 def _worker(root: str, tid: str, n: int) -> None:
     store = TaskStore(root)
     for i in range(5):
-        store.verifier_record(tid, {"passed": True, "worker": n, "i": i})
+        store.verifier_record(tid, {"passed": True, "feedback": "ok", "worker": n, "i": i}, owner="vt-owner:verifier")
 
 
 class ConcurrencyTest(unittest.TestCase):
@@ -64,7 +64,7 @@ class ConcurrencyTest(unittest.TestCase):
         finally:
             holder.wait(10)
         # 锁释放后恢复可写
-        self.store.verifier_record(self.tid, {"passed": True})
+        self.store.verifier_record(self.tid, {"passed": True, "feedback": "ok"}, owner="vt-owner:verifier")
 
     def test_stale_lease_holder_cannot_submit(self):
         self.store.claim(self.tid, "agent-old", ttl_seconds=0)

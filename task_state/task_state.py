@@ -227,6 +227,41 @@ class TaskStore:
                 return s
         raise TaskStateError(f"步骤不存在: {key}")
 
+    @staticmethod
+    def _latest_verifier(state: dict) -> dict | None:
+        records = state.get("verifier_records") or []
+        return records[-1] if records else None
+
+    @classmethod
+    def _require_done_gate(cls, state: dict) -> None:
+        unfinished = [s["key"] for s in state["plan"] if s["status"] != "done"]
+        if unfinished:
+            raise TaskStateError(f"还有未完成步骤，不能 done: {unfinished}")
+        latest = cls._latest_verifier(state)
+        if not latest or latest.get("passed") is not True:
+            raise TaskStateError("尚未通过独立 verifier，不能 done")
+
+    @staticmethod
+    def _claim_or_check_lease(state: dict, owner: str, ttl_seconds: int = 900) -> None:
+        if not owner:
+            raise TaskStateError("workflow 状态写入必须提供 owner")
+        lease = state.get("lease")
+        now = time.time()
+        if lease and lease.get("owner") != owner and lease.get("expires_at", 0) > now:
+            raise TaskStateError(
+                f"租约由 {lease['owner']} 持有，提交者 {owner!r} 无权写状态")
+        if not lease or lease.get("owner") != owner or lease.get("expires_at", 0) <= now:
+            state["lease_epoch"] = int(state.get("lease_epoch", 0)) + 1
+            state["lease"] = {
+                "owner": owner,
+                "epoch": state["lease_epoch"],
+                "heartbeat_at": now,
+                "expires_at": now + ttl_seconds,
+            }
+        else:
+            lease["heartbeat_at"] = now
+            lease["expires_at"] = now + ttl_seconds
+
     # ---------- 任务级操作 ----------
     def transition(self, task_id: str, new_status: str,
                    blocker: str | None = None,
@@ -238,19 +273,147 @@ class TaskStore:
                 raise TaskStateError(
                     f"非法状态转换: {state['status']} -> {new_status}")
             if new_status == "done":
-                unfinished = [s["key"] for s in state["plan"] if s["status"] != "done"]
-                if unfinished:
-                    raise TaskStateError(f"还有未完成步骤，不能 done: {unfinished}")
+                self._require_done_gate(state)
             state["status"] = new_status
             if new_status == "blocked":
-                state["blocker"] = {"reason": blocker or "未说明",
+                state["blocker"] = {"reason": (blocker or "未说明")[:2000],
                                      "since": now_iso()}
-                state["resume"] = {"next_action": "解决阻塞后恢复",
-                                   "entry": state.get("current_step")}
+                state["resume"] = {"next_action": "确认 blocker 已实际解除后恢复",
+                                   "entry": state.get("current_step"),
+                                   "requires_blocker_resolution": True}
             elif state.get("blocker") and new_status == "running":
                 state["blocker"] = None
             return {"to": new_status, "blocker": blocker}
         return self._mutate(task_id, "transition", fn, expected_version, owner=owner)
+
+    # ---------- verified-task 状态同步 ----------
+    # state schema 仍为 v1；workflow/blocker/resume/verifier 的新增键是
+    # 向后兼容的可选扩展，旧代码会忽略未知键，旧 state 缺少这些键也可读。
+    def workflow_register(self, task_id: str, executor_owner: str,
+                          verifier_owner: str,
+                          verifier_token_hash: str | None = None) -> dict:
+        if not executor_owner or not verifier_owner:
+            raise TaskStateError("executor_owner 和 verifier_owner 不能为空")
+        if executor_owner == verifier_owner:
+            raise TaskStateError("verifier_owner 必须不同于 executor_owner")
+        if verifier_token_hash is not None and not re.fullmatch(
+                r"[0-9a-f]{64}", verifier_token_hash):
+            raise TaskStateError("verifier_token_hash 必须是 SHA-256 十六进制摘要")
+        def fn(state):
+            if state["status"] in ("done", "cancelled"):
+                raise TaskStateError(f"任务已 {state['status']}，不能登记 workflow")
+            self._claim_or_check_lease(state, executor_owner)
+            workflow = state.setdefault("workflow", {})
+            workflow.update({
+                "executor_owner": executor_owner,
+                "verifier_owner": verifier_owner,
+                "status": "blocked" if state["status"] == "blocked" else "running",
+                "updated_at": now_iso(),
+            })
+            if verifier_token_hash is not None:
+                workflow["verifier_token_hash"] = verifier_token_hash
+            if state["status"] == "planned":
+                state["status"] = "running"
+            return {"executor_owner": executor_owner,
+                    "verifier_owner": verifier_owner,
+                    "status": state["status"]}
+        return self._mutate(task_id, "workflow_register", fn, enforce_lease=False)
+
+    def workflow_blocked(self, task_id: str, reason: str, owner: str,
+                         phase: str | None = None, entry: str | None = None,
+                         requires: list[str] | None = None) -> dict:
+        def fn(state):
+            if state["status"] in ("done", "cancelled"):
+                raise TaskStateError(f"任务已 {state['status']}，不能标记 blocked")
+            workflow = state.setdefault("workflow", {})
+            allowed_owners = {workflow.get("executor_owner"),
+                              workflow.get("verifier_owner")}
+            allowed_owners.discard(None)
+            if allowed_owners and owner not in allowed_owners:
+                raise TaskStateError("只有已登记的 executor/verifier owner 可登记 blocker")
+            # verifier 登记 blocker 时不夺取 executor 的有效租约；其余情况
+            # 按普通租约规则检查或接管过期租约。
+            lease = state.get("lease")
+            if not (owner == workflow.get("verifier_owner") and lease
+                    and lease.get("owner") == workflow.get("executor_owner")
+                    and lease.get("expires_at", 0) > time.time()):
+                self._claim_or_check_lease(state, owner)
+            state["status"] = "blocked"
+            state["blocker"] = {
+                "reason": (reason or "未说明")[:2000],
+                "since": now_iso(),
+                "phase": phase,
+                "entry": entry or state.get("current_step"),
+                "requires": list(requires or []),
+            }
+            state["resume"] = {
+                "next_action": "确认 blocker 已实际解除后恢复",
+                "entry": entry or state.get("current_step"),
+                "requires_blocker_resolution": True,
+            }
+            workflow["status"] = "blocked"
+            workflow["updated_at"] = now_iso()
+            return {"status": "blocked", "phase": phase,
+                    "reason": state["blocker"]["reason"]}
+        return self._mutate(task_id, "workflow_blocked", fn, enforce_lease=False)
+
+    def workflow_resume(self, task_id: str, owner: str,
+                        resolution_evidence: str) -> dict:
+        if not resolution_evidence or not resolution_evidence.strip():
+            raise TaskStateError("恢复 blocked 任务必须提供 blocker 已解除的证据")
+        def fn(state):
+            if state["status"] != "blocked":
+                raise TaskStateError(f"任务状态为 {state['status']}，不是 blocked")
+            workflow = state.setdefault("workflow", {})
+            executor_owner = workflow.get("executor_owner")
+            if executor_owner and owner != executor_owner:
+                raise TaskStateError("只有已登记的 executor owner 可恢复 workflow")
+            self._claim_or_check_lease(state, owner)
+            previous_blocker = state.get("blocker")
+            state["status"] = "running"
+            state["blocker"] = None
+            all_done = all(s["status"] == "done" for s in state["plan"])
+            latest = self._latest_verifier(state)
+            if all_done and (not latest or latest.get("passed") is not True):
+                next_action = "补独立验证"
+            elif all_done:
+                next_action = "验证已通过，只收尾"
+            else:
+                next_action = "继续未完成步骤"
+            state["resume"] = {"next_action": next_action,
+                               "entry": state.get("current_step"),
+                               "requires_blocker_resolution": False}
+            workflow["status"] = "running"
+            workflow["updated_at"] = now_iso()
+            workflow["last_blocker_resolution"] = {
+                "evidence": resolution_evidence.strip()[:2000],
+                "previous_blocker": previous_blocker,
+                "at": now_iso(),
+            }
+            return {"status": "running", "next_action": next_action}
+        return self._mutate(task_id, "workflow_resume", fn, enforce_lease=False)
+
+    def workflow_done(self, task_id: str, owner: str) -> dict:
+        def fn(state):
+            if state["status"] == "done":
+                return {"status": "done", "already_done": True}
+            if state["status"] == "cancelled":
+                raise TaskStateError("任务已 cancelled，不能标记 done")
+            workflow = state.setdefault("workflow", {})
+            executor_owner = workflow.get("executor_owner")
+            if executor_owner and owner != executor_owner:
+                raise TaskStateError("只有已登记的 executor owner 可收尾 workflow")
+            self._claim_or_check_lease(state, owner)
+            self._require_done_gate(state)
+            state["status"] = "done"
+            state["blocker"] = None
+            state["resume"] = {"next_action": "已交付", "entry": None,
+                               "requires_blocker_resolution": False}
+            workflow["status"] = "done"
+            workflow["updated_at"] = now_iso()
+            state["lease"] = None
+            return {"status": "done", "already_done": False}
+        return self._mutate(task_id, "workflow_done", fn, enforce_lease=False)
 
     # ---------- 步骤级操作 ----------
     def step_start(self, task_id: str, key: str, owner: str | None = None) -> dict:
@@ -315,6 +478,17 @@ class TaskStore:
                  "at": now_iso()})
             step["status"] = "failed"
             step["last_error"] = reason
+            latest = self._latest_verifier(state)
+            if latest and latest.get("passed") is True:
+                state.setdefault("verifier_records", []).append({
+                    "passed": False,
+                    "feedback": f"步骤 {key} 已重开，旧 verifier 通过记录失效",
+                    "invalidated": True,
+                    "at": now_iso(),
+                })
+            if state.get("workflow"):
+                state["workflow"]["status"] = "running"
+                state["workflow"]["updated_at"] = now_iso()
             state["resume"] = {"next_action": f"修复步骤 {key}", "entry": key}
             return {"step": key, "reason": reason}
         return self._mutate(task_id, "step_reopen", fn, owner=owner)
@@ -384,13 +558,47 @@ class TaskStore:
 
     # ---------- Verifier 记录 ----------
     def verifier_record(self, task_id: str, record: dict,
-                        owner: str | None = None) -> dict:
+                        owner: str | None = None,
+                        verifier_token: str | None = None) -> dict:
+        if not isinstance(record, dict):
+            raise TaskStateError("verifier record 必须是对象")
+        if not isinstance(record.get("passed"), bool):
+            raise TaskStateError("verifier record.passed 必须是布尔值")
+        if not isinstance(record.get("feedback", ""), str):
+            raise TaskStateError("verifier record.feedback 必须是字符串")
+        checked = record.get("checked_evidence", [])
+        if not isinstance(checked, list) or not all(
+                isinstance(item, str) for item in checked):
+            raise TaskStateError("verifier record.checked_evidence 必须是字符串数组")
         def fn(state):
+            workflow = state.get("workflow") or {}
+            executor_owner = workflow.get("executor_owner")
+            verifier_owner = workflow.get("verifier_owner")
+            if not owner:
+                raise TaskStateError("verifier record 必须提供 verifier owner")
+            if executor_owner and owner == executor_owner:
+                raise TaskStateError("executor owner 不能写入 verifier 结果")
+            if verifier_owner and owner != verifier_owner:
+                raise TaskStateError("只有已登记的 verifier owner 可写入 verifier 结果")
+            if not verifier_owner and not owner.endswith(":verifier"):
+                raise TaskStateError("未登记 workflow 时 verifier owner 必须以 :verifier 结尾")
+            token_hash = workflow.get("verifier_token_hash")
+            if token_hash:
+                if not verifier_token:
+                    raise TaskStateError("verifier record 缺少 verifier token")
+                actual = hashlib.sha256(verifier_token.encode()).hexdigest()
+                if actual != token_hash:
+                    raise TaskStateError("verifier token 不匹配")
             entry = dict(record)
+            entry["feedback"] = entry.get("feedback", "")[:4000]
+            entry["checked_evidence"] = list(checked)
+            entry["verifier_owner"] = owner
             entry.setdefault("at", now_iso())
             state.setdefault("verifier_records", []).append(entry)
-            return {"passed": entry.get("passed")}
-        return self._mutate(task_id, "verifier_record", fn, owner=owner)
+            return {"passed": entry.get("passed"), "verifier_owner": owner}
+        # verifier 与 executor 使用不同 owner；不能用 executor 的租约规则
+        # 把独立验证者挡在外面。权限由上面的登记 owner + token 校验。
+        return self._mutate(task_id, "verifier_record", fn, enforce_lease=False)
 
     # ---------- 中断恢复对账 ----------
     def reconcile(self, task_id: str) -> dict:
@@ -409,12 +617,31 @@ class TaskStore:
                              "suggested_action": action})
         unknown_external = [k for k, v in state.get("external_actions", {}).items()
                             if v["status"] in ("intent", "unknown")]
+        all_done = all(s["status"] == "done" for s in state["plan"])
+        latest = self._latest_verifier(state)
+        verifier_passed = bool(latest and latest.get("passed") is True)
+        needs_verification = bool(all_done and not verifier_passed
+                                  and state["status"] != "done")
+        verified_unclosed = bool(all_done and verifier_passed
+                                 and state["status"] != "done")
+        if state["status"] == "blocked":
+            next_action = "先确认 blocker 已实际解除，再 workflow-resume"
+        elif needs_verification:
+            next_action = "补独立验证"
+        elif verified_unclosed:
+            next_action = "验证已通过，只收尾"
+        else:
+            next_action = (state.get("resume") or {}).get("next_action")
         return {
             "task_id": task_id,
             "status": state["status"],
             "current_step": state.get("current_step"),
             "blocker": state.get("blocker"),
             "resume": state.get("resume"),
+            "needs_verification": needs_verification,
+            "verified_unclosed": verified_unclosed,
+            "blocker_requires_resolution": state["status"] == "blocked",
+            "next_action": next_action,
             "in_progress_findings": findings,
             "external_actions_needing_check": unknown_external,
             "lease": state.get("lease"),
@@ -453,7 +680,20 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("verifier-record")
     p.add_argument("task_id"); p.add_argument("record", help="JSON 对象字符串")
     p.add_argument("--owner", default=None)
-    # 给写操作统一加 --owner（在各自 parser 上补）
+    p.add_argument("--verifier-token", default=None)
+    p = sub.add_parser("workflow-register")
+    p.add_argument("task_id"); p.add_argument("executor_owner")
+    p.add_argument("verifier_owner")
+    p.add_argument("--verifier-token-hash", default=None)
+    p = sub.add_parser("workflow-blocked")
+    p.add_argument("task_id"); p.add_argument("reason")
+    p.add_argument("--owner", required=True); p.add_argument("--phase", default=None)
+    p.add_argument("--entry", default=None); p.add_argument("--requires", default="[]")
+    p = sub.add_parser("workflow-resume")
+    p.add_argument("task_id"); p.add_argument("resolution_evidence")
+    p.add_argument("--owner", required=True)
+    p = sub.add_parser("workflow-done")
+    p.add_argument("task_id"); p.add_argument("--owner", required=True)
 
     args = parser.parse_args(argv)
     store = TaskStore(args.root)
@@ -485,7 +725,22 @@ def main(argv: list[str] | None = None) -> int:
             out = store.release(args.task_id, args.owner)
         elif args.cmd == "verifier-record":
             out = store.verifier_record(args.task_id, json.loads(args.record),
-                                        owner=args.owner)
+                                        owner=args.owner,
+                                        verifier_token=args.verifier_token)
+        elif args.cmd == "workflow-register":
+            out = store.workflow_register(
+                args.task_id, args.executor_owner, args.verifier_owner,
+                verifier_token_hash=args.verifier_token_hash)
+        elif args.cmd == "workflow-blocked":
+            out = store.workflow_blocked(
+                args.task_id, args.reason, owner=args.owner, phase=args.phase,
+                entry=args.entry, requires=json.loads(args.requires))
+        elif args.cmd == "workflow-resume":
+            out = store.workflow_resume(
+                args.task_id, owner=args.owner,
+                resolution_evidence=args.resolution_evidence)
+        elif args.cmd == "workflow-done":
+            out = store.workflow_done(args.task_id, owner=args.owner)
         else:  # pragma: no cover
             parser.error("unknown command")
     except TaskStateError as exc:
